@@ -93,9 +93,29 @@ struct SynologyPhotoGridView: View {
     }
 
     private var headerBar: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             Text("Synology Photos")
                 .font(.subheadline.weight(.semibold))
+                .lineLimit(1)
+
+            if let jumpBucket = viewModel.activeJumpBucket {
+                Button {
+                    Task {
+                        await viewModel.clearDateJump()
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(jumpBucket.shortLabel)
+                            .monospacedDigit()
+                        Image(systemName: "xmark.circle.fill")
+                    }
+                    .font(.caption.weight(.medium))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color.accentColor.opacity(0.14), in: Capsule())
+                }
+                .accessibilityLabel("Back to latest photos")
+            }
 
             Spacer()
 
@@ -160,16 +180,97 @@ struct SynologyPhotoGridView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if isExpanded {
-            ScrollView {
-                LazyVGrid(columns: expandedColumns, spacing: 4) {
-                    ForEach(viewModel.photos) { item in
-                        photoButton(for: item, size: nil)
+            let showScrubber = !viewModel.timelineBuckets.isEmpty
+            ZStack(alignment: .trailing) {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        Color.clear
+                            .frame(height: 0)
+                            .id("grid-top")
+
+                        if viewModel.hasMoreNewer {
+                            Button {
+                                Task {
+                                    await viewModel.loadNewerPage()
+                                }
+                            } label: {
+                                HStack(spacing: 6) {
+                                    if viewModel.isLoadingNewerPage {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                        Text("Loading newer photos…")
+                                    } else {
+                                        Image(systemName: "arrow.up")
+                                        Text("Load newer photos")
+                                    }
+                                }
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(Color.secondary.opacity(0.1), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(viewModel.isLoadingNewerPage)
+                            .padding(.top, 8)
+                            .padding(.bottom, 4)
+                            .padding(.trailing, showScrubber ? 32 : 0)
+                        }
+
+                        LazyVGrid(columns: expandedColumns, spacing: 4) {
+                            ForEach(viewModel.photos) { item in
+                                photoButton(for: item, size: nil)
+                                    .id(item.id)
+                                    .onAppear {
+                                        viewModel.loadNextPageIfNeeded(currentItem: item)
+                                    }
+                            }
+                        }
+                        .padding(.leading, 4)
+                        .padding(.vertical, 4)
+                        .padding(.trailing, showScrubber ? 36 : 4)
+
+                        if viewModel.isLoadingNextPage {
+                            ProgressView()
+                                .padding(.vertical, 16)
+                        }
+                    }
+                    .scrollIndicators(showScrubber ? .hidden : .automatic)
+                    .refreshable {
+                        if viewModel.hasMoreNewer {
+                            await viewModel.loadNewerPage()
+                        } else {
+                            await viewModel.loadRecentPhotos()
+                        }
+                    }
+                    .onChange(of: viewModel.scrollToTopToken) { _, _ in
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            proxy.scrollTo("grid-top", anchor: .top)
+                        }
+                    }
+                    .onChange(of: viewModel.scrollRestoreAnchor) { _, anchor in
+                        guard let anchor else { return }
+                        var transaction = Transaction()
+                        transaction.disablesAnimations = true
+                        withTransaction(transaction) {
+                            proxy.scrollTo(anchor.photoID, anchor: .top)
+                        }
                     }
                 }
-                .padding(4)
-            }
-            .refreshable {
-                await viewModel.loadRecentPhotos()
+
+                if showScrubber {
+                    TimelineScrubberView(
+                        buckets: viewModel.timelineBuckets,
+                        activeBucketID: viewModel.activeJumpBucket?.id,
+                        onSelectBucket: { bucket in
+                            Task {
+                                await viewModel.jumpToBucket(bucket)
+                            }
+                        }
+                    )
+                    .padding(.vertical, 8)
+                    .padding(.trailing, 4)
+                }
             }
         } else {
             GeometryReader { geometry in
@@ -178,6 +279,14 @@ struct SynologyPhotoGridView: View {
                     LazyHGrid(rows: compactRows, spacing: 4) {
                         ForEach(viewModel.photos) { item in
                             photoButton(for: item, size: rowHeight)
+                                .onAppear {
+                                    viewModel.loadNextPageIfNeeded(currentItem: item)
+                                }
+                        }
+
+                        if viewModel.isLoadingNextPage {
+                            ProgressView()
+                                .frame(width: 44, height: rowHeight)
                         }
                     }
                     .padding(4)

@@ -98,8 +98,142 @@ struct SynologyAuthData: Decodable, Sendable {
     let synotoken: String?
 }
 
+struct SynologyPhotoPage: Sendable {
+    let items: [SynologyPhotoItem]
+    let hasMore: Bool
+    /// Number of items returned by the server before client-side deduplication.
+    let rawCount: Int
+}
+
+struct SynologyScrollAnchor: Equatable, Sendable {
+    let photoID: Int
+    let token: Int
+}
+
+struct SynologyTimelineBucket: Identifiable, Hashable, Sendable {
+    let year: Int
+    let month: Int
+    let itemCount: Int
+
+    private static let localizedShortMonthSymbols: [String] = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.locale = .current
+        return calendar.shortMonthSymbols
+    }()
+
+    var id: String {
+        String(format: "%04d-%02d", year, month)
+    }
+
+    var shortMonthLabel: String {
+        let symbols = Self.localizedShortMonthSymbols
+        guard (1...12).contains(month), symbols.count >= month else {
+            return String(format: "%02d", month)
+        }
+        return symbols[month - 1]
+    }
+
+    var shortLabel: String {
+        "\(shortMonthLabel) \(year)"
+    }
+
+    /// Last second of this month in the current calendar, used as `end_time` for continuous Option B scrolling.
+    var endTimestamp: TimeInterval {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .current
+        var components = DateComponents()
+        components.year = year
+        components.month = month
+        components.day = 1
+        guard let startOfMonth = calendar.date(from: components),
+              let startOfNextMonth = calendar.date(byAdding: .month, value: 1, to: startOfMonth) else {
+            return Date().timeIntervalSince1970
+        }
+        return startOfNextMonth.timeIntervalSince1970 - 1
+    }
+}
+
 struct SynologyBrowseListData: Decodable, Sendable {
     let list: [SynologyRawPhotoItem]
+}
+
+struct SynologyTimelineData: Decodable, Sendable {
+    struct Entry: Decodable, Sendable {
+        let year: Int?
+        let month: Int?
+        let day: Int?
+        let itemCount: Int?
+
+        enum CodingKeys: String, CodingKey {
+            case year
+            case month
+            case day
+            case itemCount = "item_count"
+        }
+    }
+
+    struct Section: Decodable, Sendable {
+        let year: Int?
+        let month: Int?
+        let itemCount: Int?
+        let list: [Entry]?
+
+        enum CodingKeys: String, CodingKey {
+            case year
+            case month
+            case itemCount = "item_count"
+            case list
+        }
+    }
+
+    let section: [Section]?
+    let list: [Entry]?
+
+    /// Normalizes DSM timeline payloads (month/day sections or flat lists) into newest-first month buckets.
+    func toMonthBuckets() -> [SynologyTimelineBucket] {
+        var countsByMonth: [String: (year: Int, month: Int, count: Int)] = [:]
+
+        func record(year: Int?, month: Int?, count: Int?) {
+            guard let year, let month, (1...12).contains(month), year > 1900 else { return }
+            let key = String(format: "%04d-%02d", year, month)
+            let increment = max(count ?? 1, 0)
+            if let existing = countsByMonth[key] {
+                countsByMonth[key] = (year, month, existing.count + increment)
+            } else {
+                countsByMonth[key] = (year, month, increment)
+            }
+        }
+
+        if let sections = section {
+            for sec in sections {
+                if let entries = sec.list, !entries.isEmpty {
+                    for entry in entries {
+                        record(
+                            year: entry.year ?? sec.year,
+                            month: entry.month ?? sec.month,
+                            count: entry.itemCount
+                        )
+                    }
+                } else {
+                    record(year: sec.year, month: sec.month, count: sec.itemCount)
+                }
+            }
+        }
+
+        if let entries = list {
+            for entry in entries {
+                record(year: entry.year, month: entry.month, count: entry.itemCount)
+            }
+        }
+
+        return countsByMonth.values
+            .filter { $0.count > 0 }
+            .map { SynologyTimelineBucket(year: $0.year, month: $0.month, itemCount: $0.count) }
+            .sorted {
+                if $0.year != $1.year { return $0.year > $1.year }
+                return $0.month > $1.month
+            }
+    }
 }
 
 struct SynologyRawPhotoItem: Decodable, Sendable {

@@ -53,14 +53,17 @@ actor SynologyPhotosService {
 
     // MARK: - Public API
 
-    /// Fetches recent photo metadata via `SYNO.Foto.Browse.Item` (`method=list`).
-    func fetchRecentPhotos(offset: Int = 0, limit: Int = 60) async throws -> [SynologyPhotoItem] {
+    /// Fetches a page of photo metadata via `SYNO.Foto.Browse.Item` (`method=list`).
+    /// Pass `endTime` with `ascending: false` to page older, or `startTime` with `ascending: true` to page newer.
+    func fetchRecentPhotos(
+        offset: Int = 0,
+        limit: Int = 60,
+        startTime: TimeInterval? = nil,
+        endTime: TimeInterval? = nil,
+        ascending: Bool = false
+    ) async throws -> SynologyPhotoPage {
         try await withSessionRetry { session in
-            let primaryBase = session.apiBasePath ?? "/photo/webapi"
-            let alternateBase = primaryBase == "/webapi" ? "/photo/webapi" : "/webapi"
-            let candidateBases = [primaryBase, alternateBase]
-
-            let bodyParams: [(String, String)] = [
+            var bodyParams: [(String, String)] = [
                 ("api", "SYNO.Foto.Browse.Item"),
                 ("version", "1"),
                 ("method", "list"),
@@ -68,58 +71,134 @@ actor SynologyPhotosService {
                 ("limit", String(limit)),
                 ("type", "photo"),
                 ("sort_by", "takentime"),
-                ("sort_direction", "desc"),
+                ("sort_direction", ascending ? "asc" : "desc"),
                 ("additional", "[\"thumbnail\",\"resolution\",\"orientation\"]")
             ]
-
-            var lastError: SynologyError?
-
-            for basePath in candidateBases {
-                let entryPath = "\(basePath)/entry.cgi"
-                var queryItems = [URLQueryItem(name: "_sid", value: session.sid)]
-                if let synoToken = session.synoToken, !synoToken.isEmpty {
-                    queryItems.append(URLQueryItem(name: "SynoToken", value: synoToken))
-                }
-
-                let url = try SynologyURLBuilder.endpointURL(
-                    baseURL: session.serverURL,
-                    path: entryPath,
-                    queryItems: queryItems
-                )
-
-                var request = URLRequest(url: url)
-                request.httpMethod = "POST"
-                request.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
-                if let synoToken = session.synoToken, !synoToken.isEmpty {
-                    request.setValue(synoToken, forHTTPHeaderField: "X-SYNO-TOKEN")
-                }
-                request.httpBody = SynologyURLBuilder.formEncodedBody(bodyParams)
-
-                let (data, response) = try await urlSession.data(for: request)
-                if let httpResponse = response as? HTTPURLResponse,
-                   httpResponse.statusCode == 403 || httpResponse.statusCode == 404 {
-                    let details = "\(entryPath) on \(session.serverURL.host ?? "NAS")"
-                    Self.logger.error("Browse failed HTTP \(httpResponse.statusCode) at \(details, privacy: .public)")
-                    lastError = .httpError(httpResponse.statusCode, details: details)
-                    continue
-                }
-
-                try validateHTTPResponse(response, path: entryPath, host: session.serverURL.host)
-
-                let apiResponse = try decoder.decode(SynologyAPIResponse<SynologyBrowseListData>.self, from: data)
-                guard apiResponse.success, let listData = apiResponse.data else {
-                    throw SynologyError.apiError(code: apiResponse.error?.code ?? -1, context: "browse")
-                }
-
-                if basePath != primaryBase {
-                    await authService.updateAPIBasePath(basePath)
-                }
-                Self.logger.info("Browse succeeded at \(entryPath, privacy: .public) with \(listData.list.count) items")
-                return listData.list.map { $0.toPhotoItem() }
+            if let startTime {
+                bodyParams.append(("start_time", String(Int(startTime))))
+            }
+            if let endTime {
+                bodyParams.append(("end_time", String(Int(endTime))))
             }
 
-            throw lastError ?? SynologyError.invalidResponse
+            let data = try await performEntryPost(bodyParams: bodyParams, session: session, context: "browse")
+            let apiResponse = try decoder.decode(SynologyAPIResponse<SynologyBrowseListData>.self, from: data)
+            guard apiResponse.success, let listData = apiResponse.data else {
+                throw SynologyError.apiError(code: apiResponse.error?.code ?? -1, context: "browse")
+            }
+
+            let items = listData.list.map { $0.toPhotoItem() }
+            return SynologyPhotoPage(
+                items: items,
+                hasMore: items.count >= limit,
+                rawCount: listData.list.count
+            )
         }
+    }
+
+    /// Fetches newest-first month/year counts via `SYNO.Foto.Browse.Timeline` (`method=get`).
+    func fetchTimelineBuckets() async throws -> [SynologyTimelineBucket] {
+        try await withSessionRetry { session in
+            let attempts: [[(String, String)]] = [
+                [
+                    ("api", "SYNO.Foto.Browse.Timeline"),
+                    ("version", "2"),
+                    ("method", "get"),
+                    ("type", "photo"),
+                    ("timeline_group_unit", "month")
+                ],
+                [
+                    ("api", "SYNO.Foto.Browse.Timeline"),
+                    ("version", "1"),
+                    ("method", "get"),
+                    ("type", "photo"),
+                    ("timeline_group_unit", "month")
+                ],
+                [
+                    ("api", "SYNO.Foto.Browse.Timeline"),
+                    ("version", "1"),
+                    ("method", "get"),
+                    ("type", "photo")
+                ]
+            ]
+
+            for params in attempts {
+                let data = try await performEntryPost(bodyParams: params, session: session, context: "timeline")
+                let apiResponse = try decoder.decode(SynologyAPIResponse<SynologyTimelineData>.self, from: data)
+                if apiResponse.success, let payload = apiResponse.data {
+                    let buckets = payload.toMonthBuckets()
+                    if !buckets.isEmpty {
+                        Self.logger.info("Loaded \(buckets.count) timeline month buckets")
+                        return buckets
+                    }
+                    if let rawObject = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       let dataDict = rawObject["data"] as? [String: Any] {
+                        let keys = dataDict.keys.sorted().joined(separator: ",")
+                        Self.logger.info("Timeline succeeded but decoded 0 buckets; data keys: \(keys, privacy: .public)")
+                    }
+                } else {
+                    let code = apiResponse.error?.code ?? -1
+                    Self.logger.info("Timeline attempt returned API error \(code)")
+                    if code == 105 || code == 106 || code == 107 || code == 119 {
+                        throw SynologyError.apiError(code: code, context: "timeline")
+                    }
+                }
+            }
+
+            return []
+        }
+    }
+
+    private func performEntryPost(
+        bodyParams: [(String, String)],
+        session: SynologySession,
+        context: String
+    ) async throws -> Data {
+        let primaryBase = session.apiBasePath ?? "/photo/webapi"
+        let alternateBase = primaryBase == "/webapi" ? "/photo/webapi" : "/webapi"
+        let candidateBases = [primaryBase, alternateBase]
+
+        var lastError: SynologyError?
+
+        for basePath in candidateBases {
+            let entryPath = "\(basePath)/entry.cgi"
+            var queryItems = [URLQueryItem(name: "_sid", value: session.sid)]
+            if let synoToken = session.synoToken, !synoToken.isEmpty {
+                queryItems.append(URLQueryItem(name: "SynoToken", value: synoToken))
+            }
+
+            let url = try SynologyURLBuilder.endpointURL(
+                baseURL: session.serverURL,
+                path: entryPath,
+                queryItems: queryItems
+            )
+
+            var request = URLRequest(url: url)
+            request.httpMethod = "POST"
+            request.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
+            if let synoToken = session.synoToken, !synoToken.isEmpty {
+                request.setValue(synoToken, forHTTPHeaderField: "X-SYNO-TOKEN")
+            }
+            request.httpBody = SynologyURLBuilder.formEncodedBody(bodyParams)
+
+            let (data, response) = try await urlSession.data(for: request)
+            if let httpResponse = response as? HTTPURLResponse,
+               httpResponse.statusCode == 403 || httpResponse.statusCode == 404 {
+                let details = "\(entryPath) on \(session.serverURL.host ?? "NAS")"
+                Self.logger.error("\(context, privacy: .public) failed HTTP \(httpResponse.statusCode) at \(details, privacy: .public)")
+                lastError = .httpError(httpResponse.statusCode, details: details)
+                continue
+            }
+
+            try validateHTTPResponse(response, path: entryPath, host: session.serverURL.host)
+
+            if basePath != primaryBase {
+                await authService.updateAPIBasePath(basePath)
+            }
+            return data
+        }
+
+        throw lastError ?? SynologyError.invalidResponse
     }
 
     /// Downloads and downsamples a thumbnail via `SYNO.Foto.Thumbnail`, cached under a strict byte cap.
